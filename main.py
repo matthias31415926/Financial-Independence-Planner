@@ -151,7 +151,8 @@ def main():
 
     st.title("🚀 Financial Independence Planner")
     st.caption(
-        "1. Estimate monthly FI expenses → 2. Test long-term portfolio survival across historical scenarios."
+        "plan your financial future with this simple tool:" \n
+        "1. Estimate monthly expenses → 2. Test long-term portfolio survival across historical scenarios."
     )
 
     if "mc_monthly_wd" not in st.session_state:
