@@ -83,7 +83,7 @@ def run_withdrawal_simulation(
     down_threshold_pct=0.0,
     seed=42
 ):
-    """Simulates multi-year portfolio trajectories with optional down-year withdrawal deferral & catch-up."""
+    """Simulates multi-year portfolio trajectories with down-threshold buffer & ATH catch-up."""
     rng = np.random.default_rng(seed)
     hist_arr = np.array(HISTORICAL_RETURNS, dtype=float) / 100.0
     sim_returns = sample_returns(rng, hist_arr, n_sims, n_years, method, block_len)
@@ -91,42 +91,50 @@ def run_withdrawal_simulation(
     infl = float(inflation_pct) / 100.0
     base_annual_wd = float(monthly_withdrawal) * 12.0
     threshold_ret = -abs(float(down_threshold_pct)) / 100.0
-    max_streak = max(1, int(buffer_years))
+    max_buf_yrs = max(1, int(buffer_years))
 
     trajectories = np.zeros((n_sims, n_years + 1), dtype=float)
     trajectories[:, 0] = float(initial_capital)
 
     balances = np.full(n_sims, float(initial_capital), dtype=float)
+    peak_balance = np.full(n_sims, float(initial_capital), dtype=float)
     deferred_wd = np.zeros(n_sims, dtype=float)
-    skip_streak = np.zeros(n_sims, dtype=int)
-    skip_next_year = np.zeros(n_sims, dtype=bool)
+    buffer_active = np.zeros(n_sims, dtype=bool)
+    buffer_yrs_used = np.zeros(n_sims, dtype=int)
 
     for y in range(n_years):
         annual_wd_y = base_annual_wd * ((1.0 + infl) ** y)
         r_y = sim_returns[:, y]
 
         if use_cash_buffer:
-            # Determine withdrawal for year y:
-            # If flagged to skip from previous year's down market, defer this year's withdrawal
-            # (up to max_streak consecutive skipped years) and add to deferred_wd.
-            # On a positive return year (> 0), withdraw current year's need + all accumulated deferred_wd.
-            is_up = r_y > 0.0
-            can_skip = skip_next_year & (~is_up) & (skip_streak < max_streak)
+            # Skip regular withdrawal when buffer is active and buffer years remain
+            skip_now = buffer_active & (buffer_yrs_used < max_buf_yrs)
+            deferred_wd = np.where(skip_now, deferred_wd + annual_wd_y, deferred_wd)
+            buffer_yrs_used = np.where(skip_now, buffer_yrs_used + 1, buffer_yrs_used)
+            wd_this_year = np.where(skip_now, 0.0, annual_wd_y)
 
-            deferred_wd = np.where(can_skip, deferred_wd + annual_wd_y, deferred_wd)
-            skip_streak = np.where(can_skip, skip_streak + 1, np.where(is_up, 0, skip_streak))
+            # Funds stay invested during the year
+            balances = np.maximum(0.0, balances * (1.0 + r_y) - wd_this_year)
 
-            wd_this_year = np.where(
-                can_skip,
-                0.0,
-                np.where(is_up, annual_wd_y + deferred_wd, annual_wd_y)
-            )
-            deferred_wd = np.where(is_up, 0.0, deferred_wd)
+            # Check if portfolio reached a new all-time high after this year's return & withdrawal
+            hit_ath = balances > peak_balance
+            peak_balance = np.maximum(peak_balance, balances)
 
-            balances = np.maximum(0.0, (balances - wd_this_year) * (1.0 + r_y))
+            # Catch up all deferred withdrawals at next ATH or when buffer years run out
+            buffer_expired = buffer_active & (buffer_yrs_used >= max_buf_yrs)
+            catchup_event = buffer_active & (hit_ath | buffer_expired) & (deferred_wd > 0.0)
+            catchup_amt = np.where(catchup_event, np.minimum(balances, deferred_wd), 0.0)
+            balances = np.maximum(0.0, balances - catchup_amt)
+            deferred_wd = np.where(catchup_event, 0.0, deferred_wd)
 
-            # Evaluate year y return to decide whether next year's withdrawal should be skipped
-            skip_next_year = (r_y <= threshold_ret) & (skip_streak < max_streak)
+            # Deactivate buffer upon hitting a new ATH or exhausting buffer years
+            buffer_active = np.where(hit_ath | buffer_expired, False, buffer_active)
+
+            # Activate buffer if this year's return is worse than -down_threshold_pct
+            triggered = r_y < threshold_ret
+            newly_triggered = triggered & (~buffer_active)
+            buffer_active = np.where(newly_triggered, True, buffer_active)
+            buffer_yrs_used = np.where(newly_triggered, 0, buffer_yrs_used)
         else:
             balances = np.maximum(0.0, (balances - annual_wd_y) * (1.0 + r_y))
 
@@ -327,14 +335,14 @@ def main():
 
             st.markdown("#### 🛡️ Cash Buffer Rule")
             mc_use_buffer = st.checkbox(
-                "Skip withdrawal after down year & catch up on recovery",
+                "Enable buffer after down year (catch up at ATH or buffer end)",
                 value=False,
                 key="mc_use_buffer"
             )
             b_sub1, b_sub2 = st.columns(2)
             with b_sub1:
                 mc_buffer_years = st.number_input(
-                    "Max skip years",
+                    "Buffer years",
                     min_value=1,
                     max_value=10,
                     value=3,
@@ -396,7 +404,7 @@ def main():
                     ))
 
                 buffer_tag = (
-                    f" | Buffer: {int(mc_buffer_years)}y @ ≤-{mc_down_threshold:g}%"
+                    f" | Buffer: {int(mc_buffer_years)}y < -{mc_down_threshold:g}%"
                     if mc_use_buffer else ""
                 )
                 fig_traj.update_layout(
