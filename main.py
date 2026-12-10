@@ -13,7 +13,7 @@ HISTORICAL_RETURNS = [
     -16.52, 18.97, -4.66, 23.13, 5.58, 21.32, 14.00, 16.23, 24.80, 25.34,
     -12.92, -16.52, -19.54, 33.76, 15.25, 10.02, 20.65, 9.57, -40.33, 30.79,
     12.34, -5.02, 16.54, 27.37, 5.50, -0.32, 8.15, 23.07, -8.20, 28.40,
-    16.50, 22.35, -17.73, 24.42, 19.19, 21,60
+    16.50, 22.35, -17.73, 24.42, 19.19, 21.60
 ]
 
 DEFAULT_ETF_CAPITAL = 500000
@@ -78,23 +78,58 @@ def run_withdrawal_simulation(
     n_sims,
     method,
     block_len,
+    use_cash_buffer=False,
+    buffer_years=3,
+    down_threshold_pct=0.0,
     seed=42
 ):
-    """Simulates multi-year portfolio trajectories with inflation-adjusted withdrawals clamped at 0."""
+    """Simulates multi-year portfolio trajectories with optional down-year withdrawal deferral & catch-up."""
     rng = np.random.default_rng(seed)
     hist_arr = np.array(HISTORICAL_RETURNS, dtype=float) / 100.0
     sim_returns = sample_returns(rng, hist_arr, n_sims, n_years, method, block_len)
 
     infl = float(inflation_pct) / 100.0
     base_annual_wd = float(monthly_withdrawal) * 12.0
+    threshold_ret = -abs(float(down_threshold_pct)) / 100.0
+    max_streak = max(1, int(buffer_years))
 
     trajectories = np.zeros((n_sims, n_years + 1), dtype=float)
     trajectories[:, 0] = float(initial_capital)
 
     balances = np.full(n_sims, float(initial_capital), dtype=float)
+    deferred_wd = np.zeros(n_sims, dtype=float)
+    skip_streak = np.zeros(n_sims, dtype=int)
+    skip_next_year = np.zeros(n_sims, dtype=bool)
+
     for y in range(n_years):
         annual_wd_y = base_annual_wd * ((1.0 + infl) ** y)
-        balances = np.maximum(0.0, (balances - annual_wd_y) * (1.0 + sim_returns[:, y]))
+        r_y = sim_returns[:, y]
+
+        if use_cash_buffer:
+            # Determine withdrawal for year y:
+            # If flagged to skip from previous year's down market, defer this year's withdrawal
+            # (up to max_streak consecutive skipped years) and add to deferred_wd.
+            # On a positive return year (> 0), withdraw current year's need + all accumulated deferred_wd.
+            is_up = r_y > 0.0
+            can_skip = skip_next_year & (~is_up) & (skip_streak < max_streak)
+
+            deferred_wd = np.where(can_skip, deferred_wd + annual_wd_y, deferred_wd)
+            skip_streak = np.where(can_skip, skip_streak + 1, np.where(is_up, 0, skip_streak))
+
+            wd_this_year = np.where(
+                can_skip,
+                0.0,
+                np.where(is_up, annual_wd_y + deferred_wd, annual_wd_y)
+            )
+            deferred_wd = np.where(is_up, 0.0, deferred_wd)
+
+            balances = np.maximum(0.0, (balances - wd_this_year) * (1.0 + r_y))
+
+            # Evaluate year y return to decide whether next year's withdrawal should be skipped
+            skip_next_year = (r_y <= threshold_ret) & (skip_streak < max_streak)
+        else:
+            balances = np.maximum(0.0, (balances - annual_wd_y) * (1.0 + r_y))
+
         trajectories[:, y + 1] = balances
 
     success_rate = float(np.mean(trajectories[:, -1] > 0.0) * 100.0)
@@ -151,7 +186,7 @@ def main():
 
     st.title("🚀 Financial Independence Planner")
     st.caption(
-        "plan your financial future with this simple tool: \n"
+        "Plan your financial future with this simple tool:  \n"
         "1. Estimate monthly expenses → 2. Test long-term portfolio survival across historical scenarios."
     )
 
@@ -290,6 +325,34 @@ def main():
                 key="mc_sims"
             )
 
+            st.markdown("#### 🛡️ Cash Buffer Rule")
+            mc_use_buffer = st.checkbox(
+                "Skip withdrawal after down year & catch up on recovery",
+                value=False,
+                key="mc_use_buffer"
+            )
+            b_sub1, b_sub2 = st.columns(2)
+            with b_sub1:
+                mc_buffer_years = st.number_input(
+                    "Max skip years",
+                    min_value=1,
+                    max_value=10,
+                    value=3,
+                    step=1,
+                    disabled=not mc_use_buffer,
+                    key="mc_buffer_years"
+                )
+            with b_sub2:
+                mc_down_threshold = st.number_input(
+                    "Down threshold (%)",
+                    min_value=0.0,
+                    max_value=60.0,
+                    value=0.0,
+                    step=5.0,
+                    disabled=not mc_use_buffer,
+                    key="mc_down_threshold"
+                )
+
         success_rate, pct_trajectories, ending_vals = run_withdrawal_simulation(
             initial_capital=mc_start_2029,
             monthly_withdrawal=mc_monthly_wd,
@@ -298,6 +361,9 @@ def main():
             n_sims=int(mc_sims),
             method=mc_method,
             block_len=int(mc_block_len),
+            use_cash_buffer=bool(mc_use_buffer),
+            buffer_years=int(mc_buffer_years),
+            down_threshold_pct=float(mc_down_threshold),
             seed=42
         )
 
@@ -329,10 +395,15 @@ def main():
                         line=dict(color=color, width=width, dash=dash)
                     ))
 
+                buffer_tag = (
+                    f" | Buffer: {int(mc_buffer_years)}y @ ≤-{mc_down_threshold:g}%"
+                    if mc_use_buffer else ""
+                )
                 fig_traj.update_layout(
                     title=(
                         f"Portfolio Trajectories"
                         + (f" ({mc_block_len}y blocks)" if mc_method == "Block Bootstrap" else "")
+                        + buffer_tag
                     ),
                     xaxis_title="Year",
                     yaxis_title="Value (€)",
