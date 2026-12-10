@@ -176,7 +176,7 @@ def main():
                 "Streaming",
                 "Liability Insurance"
             ],
-            "Amount (€)": [850, 300, 300, 50, 50, 50, 20, 19, 15, 3]
+            "Amount (€)": [950, 300, 300, 50, 50, 50, 20, 19, 15, 3]
         })
 
         c_table, c_pie = st.columns([1, 1])
